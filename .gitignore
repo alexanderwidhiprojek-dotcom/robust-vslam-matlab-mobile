@@ -1,0 +1,22 @@
+# MATLAB temporary & autosave files
+*.asv
+*.m~
+*.mex*
+*.slxc
+*.autosave
+untitled*.m
+
+# Large raw live session recordings & regenerated synthetic frame dumps
+data/sessions/*.mat
+output/euroc_sample/
+
+# Privacy: raw camera snapshots from personal room/device
+output/live_mobile_sample_frame.png
+output/figures/live_*.png
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
