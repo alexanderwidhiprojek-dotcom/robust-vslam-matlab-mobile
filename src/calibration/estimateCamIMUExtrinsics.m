@@ -1,4 +1,4 @@
-function extrinsics = estimateCamIMUExtrinsics(mountingPreset, visualFrames, frameTimestamps, gyroReadings, imuTimestamps, intrinsicsObj)
+function extrinsics = estimateCamIMUExtrinsics(mountingPreset, visualFrames, frameTimestamps, gyroReadings, imuTimestamps, intrinsicsObj, maxSearchLagSec)
 %ESTIMATECAMIMUEXTRINSICS Konfigurasi Ekstrinsik Nominal Android & Estimasi Time-Offset Kamera-IMU
 %   CATATAN PENTING:
 %     Matriks rotasi & translasi di bawah ini adalah nilai NOMINAL dari
@@ -57,8 +57,11 @@ function extrinsics = estimateCamIMUExtrinsics(mountingPreset, visualFrames, fra
         if nargin >= 6 && ~isempty(intrinsicsObj)
             fLen = mean(intrinsicsObj.FocalLength);
         end
+        if nargin < 7 || isempty(maxSearchLagSec)
+            maxSearchLagSec = 0.8;
+        end
         [estTimeOffsetSec, corrPeak, isReliable] = estimateVisualGyroDelay( ...
-            visualFrames, frameTimestamps, gyroReadings, imuTimestamps, fLen);
+            visualFrames, frameTimestamps, gyroReadings, imuTimestamps, fLen, maxSearchLagSec);
     end
 
     extrinsics = struct();
@@ -73,8 +76,11 @@ function extrinsics = estimateCamIMUExtrinsics(mountingPreset, visualFrames, fra
     extrinsics.TimeOffsetReliable  = isReliable;
 end
 
-function [bestDelaySec, peakScore, isReliable] = estimateVisualGyroDelay(frames, tCam, gyro, tImu, focalPx)
+function [bestDelaySec, peakScore, isReliable] = estimateVisualGyroDelay(frames, tCam, gyro, tImu, focalPx, maxSearchLagSec)
 %ESTIMATEVISUALGYRODELAY Estimasi time-offset dt = t_imu - t_cam berbasis laju sudut optik vs giroskop
+    if nargin < 6 || isempty(maxSearchLagSec)
+        maxSearchLagSec = 0.8;
+    end
     nF = numel(frames);
     visOmegaMag = zeros(nF - 1, 1);
     tMidCam     = 0.5 * (tCam(1:end-1) + tCam(2:end));
@@ -129,8 +135,35 @@ function [bestDelaySec, peakScore, isReliable] = estimateVisualGyroDelay(frames,
     vSig = (vSig - mean(vSig)) / max(std(vSig), 1e-6);
     gSig = (gSig - mean(gSig)) / max(std(gSig), 1e-6);
 
-    maxLagSamples = round(0.8 * fsGrid); % Rentang pencarian [-0.8s, +0.8s]
-    [xc, lags] = xcorr(gSig, vSig, maxLagSamples, 'coeff');
+    nGrid = numel(tGrid);
+    minOverlap = max(80, round(0.35 * nGrid));
+    maxLagSamples = min(nGrid - minOverlap, round(maxSearchLagSec * fsGrid));
+    if maxLagSamples < 2
+        bestDelaySec = 0.0;
+        peakScore    = 0.0;
+        isReliable   = false;
+        return;
+    end
+
+    % Korelasi Pearson ternormalisasi-overlap (mencegah redaman batas N-|lag| pada xcorr 'coeff' untuk lag > 1s!)
+    lags = (-maxLagSamples:maxLagSamples)';
+    xc   = zeros(numel(lags), 1);
+    for idxL = 1:numel(lags)
+        L = lags(idxL);
+        if L >= 0
+            gOv = gSig((1 + L):nGrid);
+            vOv = vSig(1:(nGrid - L));
+        else
+            gOv = gSig(1:(nGrid + L));
+            vOv = vSig((1 - L):nGrid);
+        end
+        gZm = gOv - mean(gOv);
+        vZm = vOv - mean(vOv);
+        den = sqrt(sum(gZm.^2) * sum(vZm.^2));
+        if den > 1e-9
+            xc(idxL) = sum(gZm .* vZm) / den;
+        end
+    end
     [peakScore, idxMax] = max(xc);
 
     % Interpolasi parabolik sub-sampel sekitar puncak korelasi untuk akurasi milidetik

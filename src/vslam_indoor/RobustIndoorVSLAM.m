@@ -14,7 +14,9 @@ classdef RobustIndoorVSLAM < handle
         CameraParams = []
         IMUParams = []
         UseVisualInertial logical = false
+        AutoGuardVirtualGyroVIO logical = true
         EnableDynamicFilter logical = true
+        DeterministicFramePacing logical = true
         UsePriorDynamicBoxes logical = false
 
         % Parameter tuning monovslam
@@ -30,6 +32,7 @@ classdef RobustIndoorVSLAM < handle
     properties (SetAccess = private)
         VSLAMObj = []
         VIOActive logical = false
+        IsVirtualGyroDetected logical = false
         DynFilter
         FrameCount double = 0
         KeyFrameCount double = 0
@@ -71,7 +74,28 @@ classdef RobustIndoorVSLAM < handle
             end
 
             if nargin >= 2 && ~isempty(imuParamsObj)
-                obj.IMUParams = imuParamsObj;
+                if isstruct(imuParamsObj)
+                    if isfield(imuParamsObj, 'FactorIMUParams')
+                        obj.IMUParams = imuParamsObj.FactorIMUParams;
+                    end
+                    if isfield(imuParamsObj, 'IsVirtualGyroSuspected')
+                        obj.IsVirtualGyroDetected = logical(imuParamsObj.IsVirtualGyroSuspected);
+                    elseif isfield(imuParamsObj, 'GyroWhiteNoiseDensity')
+                        gwd = double(imuParamsObj.GyroWhiteNoiseDensity(:)');
+                        obj.IsVirtualGyroDetected = (max(gwd) / max(min(gwd), 1e-9)) > 35.0;
+                    end
+                else
+                    obj.IMUParams = imuParamsObj;
+                    try
+                        if isprop(imuParamsObj, 'GyroscopeNoise')
+                            gDiag = diag(double(imuParamsObj.GyroscopeNoise));
+                            if numel(gDiag) == 3 && (max(gDiag) / max(min(gDiag), 1e-12)) > 400.0
+                                obj.IsVirtualGyroDetected = true;
+                            end
+                        end
+                    catch
+                    end
+                end
             end
             if nargin >= 3 && isstruct(options)
                 fn = fieldnames(options);
@@ -169,6 +193,17 @@ classdef RobustIndoorVSLAM < handle
                 addFrame(obj.VSLAMObj, slamInput, packet.GyroSlice, packet.AccelSlice);
             else
                 addFrame(obj.VSLAMObj, slamInput);
+            end
+
+            % Cegah antrean internal C++ monovslam meluap (frame skipping) saat CPU sibuk / replay cepat!
+            if obj.DeterministicFramePacing && mod(obj.FrameCount, 3) == 0
+                tPace = tic;
+                while ~isDone(obj.VSLAMObj) && toc(tPace) < 2.0
+                    if hasNewKeyFrame(obj.VSLAMObj)
+                        obj.syncKeyFrameCache();
+                    end
+                    pause(0.004);
+                end
             end
 
             if hasNewKeyFrame(obj.VSLAMObj)
@@ -422,6 +457,10 @@ classdef RobustIndoorVSLAM < handle
                 if isempty(obj.IMUParams)
                     warning('RobustIndoorVSLAM:MissingIMUParams', ...
                         'UseVisualInertial=true tetapi IMUParams kosong; beralih ke mode Visual-Only.');
+                elseif obj.AutoGuardVirtualGyroVIO && obj.IsVirtualGyroDetected
+                    warning('RobustIndoorVSLAM:VirtualGyroGuard', ...
+                        ['Virtual/Software-Fused Gyroscope terdeteksi! Pre-integrasi VIO dinonaktifkan otomatis ', ...
+                         '(beralih ke Visual-Only monovslam) untuk mencegah divergensi skala/pose.']);
                 else
                     try
                         obj.VSLAMObj = monovslam(obj.Intrinsics, obj.IMUParams, ...

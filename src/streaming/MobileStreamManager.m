@@ -25,7 +25,9 @@ classdef MobileStreamManager < handle
         TargetResolution char = '640x480'   % Resolusi optimal VSLAM pada camera(mobiledev)
         EnableMobileCamera logical = true   % Set false untuk mode Outdoor GPS+IMU murni 100 Hz
         IPWebcamBaseURL char = 'http://192.168.43.1:8080'
-        TimeOffsetSec double = 0.0          % Offset waktu manual tambahan (detik)
+        TimeOffsetSec double = 0.0          % Offset waktu dt = t_imu - t_cam (detik)
+        BufferDelaySec double = 2.5         % Jeda buffer near-real-time Hybrid (0 = langsung, <= 5.0 s)
+        MaxBufferDelaySec double = 5.0      % Batas maksimum latensi buffer near-real-time (detik)
         MaxIMUBufferSamples double = 12000  % Ring-buffer terbatas (~2 menit @ 100 Hz)
         SyntheticIncludeDynamic logical = true
         SyntheticScenario char = 'indoor'   % 'indoor' atau 'outdoor'
@@ -49,6 +51,7 @@ classdef MobileStreamManager < handle
         PhoneClockAnchorDatetime = []       % Penyelaras jam datetime Android vs waktu relatif log
         LastAccLogCount double = 0
         LastGyroLogCount double = 0
+        SyncBuffer = []                     % NearRealTimeSyncBuffer untuk mode Hybrid <= 5s
 
         % Ring buffer IMU [timestamp_sec, x, y, z]
         AccelBuffer double = zeros(0, 4)
@@ -127,8 +130,26 @@ classdef MobileStreamManager < handle
                             obj.connectIPCamera(obj.IPWebcamBaseURL);
                         end
                         obj.connectMobileDev(false);
+                        if obj.BufferDelaySec > 0
+                            obj.SyncBuffer = NearRealTimeSyncBuffer(obj.BufferDelaySec, obj.MaxBufferDelaySec);
+                            obj.SyncBuffer.TimeOffsetSec = obj.TimeOffsetSec;
+                        else
+                            obj.SyncBuffer = [];
+                        end
                         obj.IsConnected   = true;
-                        obj.StatusMessage = 'Connected: MATLAB Mobile (IMU/GPS) + High-FPS Camera';
+                        obj.StatusMessage = sprintf('Connected: MATLAB Mobile (IMU/GPS) + High-FPS Camera (Buffer %.1fs)', obj.BufferDelaySec);
+
+                    case 'video_plus_sensorlog'
+                        if nargin < 2 || isempty(sourceArg)
+                            error('MobileStreamManager:MissingVideoSensorlog', ...
+                                'Berikan {videoPath, sensorlogPath} atau "video.mp4;sensorlog.mat".');
+                        end
+                        [vidPath, logArg, vOpts] = MobileStreamManager.parseVideoSensorlogArg(sourceArg);
+                        obj.ActiveDataset = MobileStreamManager.loadVideoPlusSensorlog(vidPath, logArg, vOpts);
+                        obj.Intrinsics    = obj.ActiveDataset.Intrinsics;
+                        obj.IsConnected   = true;
+                        obj.StatusMessage = sprintf('Connected: Phone Video + MATLAB Mobile Sensorlog (%d frames, dT=%.2fs)', ...
+                            numel(obj.ActiveDataset.Frames), obj.ActiveDataset.EstimatedTimeOffsetSec);
 
                     case 'ipwebcam_lan_only'
                         if nargin >= 2 && ~isempty(sourceArg)
@@ -228,7 +249,8 @@ classdef MobileStreamManager < handle
                 case 'matlab_mobile_native'
                     [packet, hasMore] = obj.readNativeMatlabMobilePacket();
 
-                case {'replay_session', 'synthetic_demo', 'matlab_mobile_sensorlog', 'euroc_mav_folder', 'tum_rgbd_folder'}
+                case {'replay_session', 'synthetic_demo', 'matlab_mobile_sensorlog', ...
+                      'euroc_mav_folder', 'tum_rgbd_folder', 'video_plus_sensorlog'}
                     [packet, hasMore] = obj.readDatasetPacket();
 
                 case 'hybrid_mobiledev_ipcam'
@@ -317,30 +339,34 @@ classdef MobileStreamManager < handle
             tGps    = zeros(0, 1);
 
             if isfield(raw, 'Acceleration') && ~isempty(raw.Acceleration)
-                T = raw.Acceleration;
-                t0Datetime = T.Timestamp(1);
-                tAcc = seconds(T.Timestamp - t0Datetime);
+                T  = raw.Acceleration;
+                rt = T.Properties.RowTimes;
+                t0Datetime = rt(1);
+                tAcc = seconds(rt - t0Datetime);
                 acc  = double([T.X, T.Y, T.Z]);
             end
 
             if isfield(raw, 'AngularVelocity') && ~isempty(raw.AngularVelocity)
-                T = raw.AngularVelocity;
-                if isempty(t0Datetime), t0Datetime = T.Timestamp(1); end
-                tGyr = seconds(T.Timestamp - t0Datetime);
+                T  = raw.AngularVelocity;
+                rt = T.Properties.RowTimes;
+                if isempty(t0Datetime), t0Datetime = rt(1); end
+                tGyr = seconds(rt - t0Datetime);
                 gyr  = double([T.X, T.Y, T.Z]);
             end
 
             if isfield(raw, 'MagneticField') && ~isempty(raw.MagneticField)
-                T = raw.MagneticField;
-                if isempty(t0Datetime), t0Datetime = T.Timestamp(1); end
-                tMag = seconds(T.Timestamp - t0Datetime);
+                T  = raw.MagneticField;
+                rt = T.Properties.RowTimes;
+                if isempty(t0Datetime), t0Datetime = rt(1); end
+                tMag = seconds(rt - t0Datetime);
                 mag  = double([T.X, T.Y, T.Z]);
             end
 
             if isfield(raw, 'Position') && ~isempty(raw.Position)
-                P = raw.Position;
-                if isempty(t0Datetime), t0Datetime = P.Timestamp(1); end
-                tGps = seconds(P.Timestamp - t0Datetime);
+                P  = raw.Position;
+                rt = P.Properties.RowTimes;
+                if isempty(t0Datetime), t0Datetime = rt(1); end
+                tGps = seconds(rt - t0Datetime);
                 altVec = zeros(height(P), 1);
                 if ismember('altitude', P.Properties.VariableNames)
                     altVec = double(P.altitude);
@@ -510,6 +536,156 @@ classdef MobileStreamManager < handle
                 'GroundTruthPos', gtPos, ...
                 'GroundTruthPoses', repmat(rigidtform3d, 0, 1));
         end
+
+        function [vidPath, logArg, opts] = parseVideoSensorlogArg(sourceArg)
+            opts = struct();
+            if iscell(sourceArg) && numel(sourceArg) >= 2
+                vidPath = char(sourceArg{1});
+                logArg  = sourceArg{2};
+                if numel(sourceArg) >= 3 && isstruct(sourceArg{3})
+                    opts = sourceArg{3};
+                end
+            elseif isstring(sourceArg) && numel(sourceArg) >= 2
+                vidPath = char(sourceArg(1));
+                logArg  = char(sourceArg(2));
+            elseif isstruct(sourceArg) && isfield(sourceArg, 'VideoPath') && isfield(sourceArg, 'SensorlogPath')
+                vidPath = char(sourceArg.VideoPath);
+                logArg  = sourceArg.SensorlogPath;
+                opts    = sourceArg;
+            elseif ischar(sourceArg) || (isstring(sourceArg) && isscalar(sourceArg))
+                parts = strsplit(char(sourceArg), {';', '|'});
+                if numel(parts) < 2
+                    error('MobileStreamManager:InvalidPairString', ...
+                        'Format string harus "path_video.mp4;path_sensorlog.mat".');
+                end
+                vidPath = strtrim(parts{1});
+                logArg  = strtrim(parts{2});
+            else
+                error('MobileStreamManager:InvalidVideoSensorlogArg', ...
+                    'Argumen video_plus_sensorlog harus cell {vid, log}, struct, atau string "vid.mp4;log.mat".');
+            end
+        end
+
+        function ds = loadVideoPlusSensorlog(videoPath, sensorlogPathOrStruct, options)
+        %LOADVIDEOPLUSSENSORLOG Fusi Video Kamera Bawaan HP (.mp4) + sensorlog_*.mat MATLAB Mobile
+        %   100% tanpa aplikasi kamera pihak ketiga! Otomatis menyelaraskan perbedaan waktu
+        %   tombol rekam kamera vs tombol Start MATLAB Mobile melalui cross-correlation
+        %   kecepatan sudut visual (optical flow) vs giroskop.
+            if nargin < 3 || ~isstruct(options)
+                options = struct();
+            end
+            if ~isfield(options, 'MaxFrames'),           options.MaxFrames = 600;          end
+            if ~isfield(options, 'FrameStride'),         options.FrameStride = 1;          end
+            if ~isfield(options, 'AutoResizeMaxDim'),    options.AutoResizeMaxDim = 640;   end
+            if ~isfield(options, 'AutoTimeSync'),        options.AutoTimeSync = true;      end
+            if ~isfield(options, 'MaxSearchLagSec'),     options.MaxSearchLagSec = 6.0;    end
+            if ~isfield(options, 'ManualTimeOffsetSec'), options.ManualTimeOffsetSec = NaN; end
+            if ~isfield(options, 'Intrinsics'),          options.Intrinsics = [];          end
+
+            if ~isfile(videoPath)
+                error('MobileStreamManager:VideoNotFound', 'File video tidak ditemukan: %s', char(videoPath));
+            end
+
+            slog = MobileStreamManager.parseMatlabMobileSensorlog(sensorlogPathOrStruct);
+
+            vr = VideoReader(char(videoPath));
+            fpsRaw = vr.FrameRate;
+            if isempty(fpsRaw) || fpsRaw <= 0, fpsRaw = 30.0; end
+
+            frames = {};
+            tCam   = zeros(0, 1);
+            rawIdx = 0;
+            stride = max(1, round(options.FrameStride));
+
+            while hasFrame(vr) && numel(frames) < options.MaxFrames
+                img = readFrame(vr);
+                tNowFrame = vr.CurrentTime - (1.0 / fpsRaw);
+                if tNowFrame < 0, tNowFrame = rawIdx / fpsRaw; end
+                rawIdx = rawIdx + 1;
+
+                if mod(rawIdx - 1, stride) ~= 0
+                    continue;
+                end
+
+                if options.AutoResizeMaxDim > 0
+                    maxDim = max(size(img, 1), size(img, 2));
+                    if maxDim > options.AutoResizeMaxDim
+                        img = imresize(img, options.AutoResizeMaxDim / maxDim);
+                    end
+                end
+
+                frames{end+1, 1} = img; %#ok<AGROW>
+                tCam(end+1, 1)   = double(tNowFrame); %#ok<AGROW>
+            end
+
+            if isempty(frames)
+                error('MobileStreamManager:EmptyVideo', 'Video tidak memiliki frame yang dapat dibaca: %s', char(videoPath));
+            end
+
+            tCam = tCam - tCam(1);
+            imgSz = [size(frames{1}, 1), size(frames{1}, 2)];
+            if ~isempty(options.Intrinsics)
+                intrObj = options.Intrinsics;
+                if any(intrObj.ImageSize ~= imgSz)
+                    tmpMgr = MobileStreamManager('synthetic_demo');
+                    tmpMgr.setIntrinsics(intrObj);
+                    tmpMgr.adjustIntrinsicsToFrame(frames{1});
+                    intrObj = tmpMgr.Intrinsics;
+                end
+            else
+                fIso    = round(0.82 * max(imgSz));
+                intrObj = cameraIntrinsics([fIso, fIso], [imgSz(2)/2, imgSz(1)/2], imgSz);
+            end
+
+            % Estimasi otomatis time-offset dt = t_imu - t_cam
+            estOffset  = 0.0;
+            corrScore  = NaN;
+            syncReliab = false;
+            if isfinite(options.ManualTimeOffsetSec)
+                estOffset  = double(options.ManualTimeOffsetSec);
+                syncReliab = true;
+            elseif options.AutoTimeSync && numel(frames) >= 12 && size(slog.GyroReadings, 1) >= 20
+                extSync = estimateCamIMUExtrinsics('android_portrait_back', ...
+                    frames, tCam, slog.GyroReadings, slog.IMUTimestamps, intrObj, options.MaxSearchLagSec);
+                corrScore  = extSync.CorrelationScore;
+                syncReliab = extSync.TimeOffsetReliable;
+                if extSync.TimeOffsetReliable || (isfinite(corrScore) && corrScore >= 0.40)
+                    estOffset = extSync.EstimatedTimeOffset;
+                end
+            end
+
+            % Selaraskan waktu IMU & GPS ke basis waktu video kamera (t_aligned = t_imu - dt)
+            tImuAligned = slog.IMUTimestamps - estOffset;
+            tGpsAligned = slog.GPSTimestamps - estOffset;
+
+            effFPS = fpsRaw / stride;
+            if numel(tCam) >= 2
+                effFPS = 1.0 / max(1e-3, median(diff(tCam)));
+            end
+
+            ds = struct( ...
+                'Type', 'video_plus_sensorlog', ...
+                'Intrinsics', intrObj, ...
+                'FPS', effFPS, ...
+                'IMUSampleRate', slog.IMUSampleRate, ...
+                'EstimatedTimeOffsetSec', estOffset, ...
+                'TimeSyncCorrelationScore', corrScore, ...
+                'TimeSyncReliable', syncReliab, ...
+                'FrameTimestamps', tCam, ...
+                'Frames', {frames}, ...
+                'IMUTimestamps', tImuAligned, ...
+                'AccelReadings', slog.AccelReadings, ...
+                'GyroReadings', slog.GyroReadings, ...
+                'MagReadings', slog.MagReadings, ...
+                'GPSTimestamps', tGpsAligned, ...
+                'GPSLLA', slog.GPSLLA, ...
+                'GPSRawENU', slog.GPSRawENU, ...
+                'GPSVelocity', slog.GPSVelocity, ...
+                'GPSHorizAccuracy', slog.GPSHorizAccuracy, ...
+                'GPSOutageMask', slog.GPSOutageMask, ...
+                'GroundTruthPos', zeros(0, 3), ...
+                'GroundTruthPoses', repmat(rigidtform3d, 0, 1));
+        end
     end
 
     methods (Access = private)
@@ -591,11 +767,11 @@ classdef MobileStreamManager < handle
             accAll = zeros(0, 3); tAccAll = zeros(0, 1);
             gyrAll = zeros(0, 3); tGyrAll = zeros(0, 1);
             magAll = zeros(0, 3);
-            lat = []; lon = []; tPos = []; alt = []; hacc = [];
+            lat = []; lon = []; tPos = []; spd = []; crs = []; alt = []; hacc = [];
             try [accAll, tAccAll] = accellog(obj.MobileDevObj); catch, end
             try [gyrAll, tGyrAll] = angvellog(obj.MobileDevObj); catch, end
             try [magAll, ~]       = magfieldlog(obj.MobileDevObj); catch, end
-            try [lat, lon, tPos, ~, ~, alt, hacc] = poslog(obj.MobileDevObj); catch, end
+            try [lat, lon, tPos, spd, crs, alt, hacc] = poslog(obj.MobileDevObj); catch, end
 
             % Tentukan waktu tNow pada basis waktu relatif sensor HP (detik sejak Logging=1)
             if ~isempty(tShot) && isdatetime(tShot)
@@ -619,15 +795,7 @@ classdef MobileStreamManager < handle
             obj.ingestMobileDevLogs(accAll, tAccAll, gyrAll, tGyrAll);
             [accSlice, gyrSlice, tSlice] = obj.sliceIMUWindow(tPrev, tNow);
 
-            latestGPS = [];
-            if ~isempty(lat)
-                latestGPS = struct( ...
-                    'Timestamp', double(tPos(end)), ...
-                    'Latitude', double(lat(end)), ...
-                    'Longitude', double(lon(end)), ...
-                    'Altitude', double(alt(end)), ...
-                    'HorizAccuracy', double(hacc(end)));
-            end
+            latestGPS = obj.buildGPSPacketStruct(lat, lon, tPos, spd, crs, alt, hacc);
 
             magSlice = zeros(0, 3);
             if ~isempty(magAll)
@@ -651,13 +819,13 @@ classdef MobileStreamManager < handle
             if size(accAll, 1) > obj.LastAccLogCount
                 newIdx = (obj.LastAccLogCount + 1):size(accAll, 1);
                 obj.AccelBuffer = obj.appendRingBuffer(obj.AccelBuffer, ...
-                    [double(tAccAll(newIdx)) + obj.TimeOffsetSec, double(accAll(newIdx, :))]);
+                    [double(tAccAll(newIdx)) - obj.TimeOffsetSec, double(accAll(newIdx, :))]);
                 obj.LastAccLogCount = size(accAll, 1);
             end
             if size(gyrAll, 1) > obj.LastGyroLogCount
                 newIdx = (obj.LastGyroLogCount + 1):size(gyrAll, 1);
                 obj.GyroBuffer = obj.appendRingBuffer(obj.GyroBuffer, ...
-                    [double(tGyrAll(newIdx)) + obj.TimeOffsetSec, double(gyrAll(newIdx, :))]);
+                    [double(tGyrAll(newIdx)) - obj.TimeOffsetSec, double(gyrAll(newIdx, :))]);
                 obj.LastGyroLogCount = size(gyrAll, 1);
             end
 
@@ -737,14 +905,64 @@ classdef MobileStreamManager < handle
 
         function [packet, hasMore] = readHybridLivePacket(obj)
             hasMore = true;
+
+            % Jika BufferDelaySec > 0, jalankan pipeline Near-Real-Time Sync Buffer (delay <= 5s)
+            if ~isempty(obj.SyncBuffer) && obj.BufferDelaySec > 0
+                tWaitStart = tic;
+                while true
+                    img   = obj.grabSingleIPFrame();
+                    tWall = toc(obj.StreamStartWallClock);
+                    obj.SyncBuffer.pushVideoFrame(img, tWall);
+
+                    accAll = zeros(0, 3); tAccAll = zeros(0, 1);
+                    gyrAll = zeros(0, 3); tGyrAll = zeros(0, 1);
+                    magAll = zeros(0, 3); tMagAll = zeros(0, 1);
+                    lat = []; lon = []; tPos = []; spd = []; crs = []; alt = []; hacc = [];
+                    try [accAll, tAccAll] = accellog(obj.MobileDevObj); catch, end
+                    try [gyrAll, tGyrAll] = angvellog(obj.MobileDevObj); catch, end
+                    try [magAll, tMagAll] = magfieldlog(obj.MobileDevObj); catch, end
+                    try [lat, lon, tPos, spd, crs, alt, hacc] = poslog(obj.MobileDevObj); catch, end
+
+                    if size(accAll, 1) > obj.LastAccLogCount
+                        nIdx = (obj.LastAccLogCount + 1):size(accAll, 1);
+                        obj.SyncBuffer.pushIMUBatch(tAccAll(nIdx), accAll(nIdx, :), [], []);
+                        obj.LastAccLogCount = size(accAll, 1);
+                    end
+                    if size(gyrAll, 1) > obj.LastGyroLogCount
+                        nIdx = (obj.LastGyroLogCount + 1):size(gyrAll, 1);
+                        obj.SyncBuffer.pushIMUBatch([], [], gyrAll(nIdx, :), [], tGyrAll(nIdx), []);
+                        obj.LastGyroLogCount = size(gyrAll, 1);
+                    end
+                    if ~isempty(magAll) && ~isempty(tMagAll)
+                        mTail = max(1, size(magAll, 1) - 10):size(magAll, 1);
+                        obj.SyncBuffer.pushIMUBatch([], [], [], magAll(mTail, :), [], tMagAll(mTail));
+                    end
+                    gpsFix = obj.buildGPSPacketStruct(lat, lon, tPos, spd, crs, alt, hacc);
+                    if ~isempty(gpsFix)
+                        obj.SyncBuffer.pushGPSFix(gpsFix);
+                    end
+
+                    forceNow = (toc(tWaitStart) >= obj.MaxBufferDelaySec);
+                    [isReady, packet] = obj.SyncBuffer.popReadyPacket(toc(obj.StreamStartWallClock), forceNow);
+                    if isReady
+                        return;
+                    end
+                    pause(0.03);
+                end
+            end
+
             img  = obj.grabSingleIPFrame();
-            [accAll, tAccAll] = accellog(obj.MobileDevObj);
-            [gyrAll, tGyrAll] = angvellog(obj.MobileDevObj);
-            [magAll, ~]       = magfieldlog(obj.MobileDevObj);
-            [lat, lon, tPos, ~, ~, alt, hacc] = poslog(obj.MobileDevObj);
+            accAll = zeros(0, 3); tAccAll = zeros(0, 1);
+            gyrAll = zeros(0, 3); tGyrAll = zeros(0, 1);
+            magAll = zeros(0, 3);
+            lat = []; lon = []; tPos = []; spd = []; crs = []; alt = []; hacc = [];
+            try [accAll, tAccAll] = accellog(obj.MobileDevObj); catch, end
+            try [gyrAll, tGyrAll] = angvellog(obj.MobileDevObj); catch, end
+            try [magAll, ~]       = magfieldlog(obj.MobileDevObj); catch, end
+            try [lat, lon, tPos, spd, crs, alt, hacc] = poslog(obj.MobileDevObj); catch, end
 
             if ~isempty(tAccAll)
-                tNow = double(tAccAll(end)) + obj.TimeOffsetSec;
+                tNow = double(tAccAll(end)) - obj.TimeOffsetSec;
             else
                 tNow = toc(obj.StreamStartWallClock);
             end
@@ -754,15 +972,7 @@ classdef MobileStreamManager < handle
             obj.ingestMobileDevLogs(accAll, tAccAll, gyrAll, tGyrAll);
             [accSlice, gyrSlice, tSlice] = obj.sliceIMUWindow(tPrev, tNow);
 
-            latestGPS = [];
-            if ~isempty(lat)
-                latestGPS = struct( ...
-                    'Timestamp', double(tPos(end)), ...
-                    'Latitude', double(lat(end)), ...
-                    'Longitude', double(lon(end)), ...
-                    'Altitude', double(alt(end)), ...
-                    'HorizAccuracy', double(hacc(end)));
-            end
+            latestGPS = obj.buildGPSPacketStruct(lat, lon, tPos, spd, crs, alt, hacc);
 
             magSlice = zeros(0, 3);
             if ~isempty(magAll)
@@ -872,6 +1082,24 @@ classdef MobileStreamManager < handle
                     dynBox = ds.DynamicGTBBoxes{idx};
                 end
 
+                latestGPS = [];
+                if isfield(ds, 'GPSTimestamps') && ~isempty(ds.GPSTimestamps) && isfield(ds, 'GPSLLA') && ~isempty(ds.GPSLLA)
+                    gIdx = find(ds.GPSTimestamps > tPrev & ds.GPSTimestamps <= tCurr, 1, 'last');
+                    if ~isempty(gIdx) && (~isfield(ds, 'GPSOutageMask') || ~ds.GPSOutageMask(gIdx))
+                        velG = [];
+                        if isfield(ds, 'GPSVelocity') && size(ds.GPSVelocity, 1) >= gIdx
+                            velG = ds.GPSVelocity(gIdx, :);
+                        end
+                        latestGPS = struct( ...
+                            'Timestamp', ds.GPSTimestamps(gIdx), ...
+                            'Latitude', ds.GPSLLA(gIdx, 1), ...
+                            'Longitude', ds.GPSLLA(gIdx, 2), ...
+                            'Altitude', ds.GPSLLA(gIdx, 3), ...
+                            'HorizAccuracy', ds.GPSHorizAccuracy(gIdx), ...
+                            'VelocityENU', velG);
+                    end
+                end
+
                 packet = struct( ...
                     'Timestamp', tCurr, ...
                     'Frame', ds.Frames{idx}, ...
@@ -879,7 +1107,7 @@ classdef MobileStreamManager < handle
                     'GyroSlice', gyrSlice, ...
                     'MagSlice', magSlice, ...
                     'IMUTimestamps', tSlice, ...
-                    'LatestGPS', [], ...
+                    'LatestGPS', latestGPS, ...
                     'GroundTruthPose', gtPose, ...
                     'DynamicGTBBox', dynBox);
             else
@@ -945,17 +1173,50 @@ classdef MobileStreamManager < handle
 
         function [accSlice, gyrSlice, tSlice] = sliceIMUWindow(obj, tPrev, tNow)
             accSub = obj.AccelBuffer(obj.AccelBuffer(:, 1) > tPrev & obj.AccelBuffer(:, 1) <= tNow, :);
-            gyrSub = obj.GyroBuffer(obj.GyroBuffer(:, 1) > tPrev & obj.GyroBuffer(:, 1) <= tNow, :);
-            nMin   = min(size(accSub, 1), size(gyrSub, 1));
-            if nMin == 0
+            if isempty(accSub) || isempty(obj.GyroBuffer)
                 accSlice = zeros(0, 3);
                 gyrSlice = zeros(0, 3);
                 tSlice   = zeros(0, 1);
-            else
-                accSlice = accSub(1:nMin, 2:4);
-                gyrSlice = gyrSub(1:nMin, 2:4);
-                tSlice   = accSub(1:nMin, 1);
+                return;
             end
+            tSlice   = accSub(:, 1);
+            accSlice = accSub(:, 2:4);
+            if size(obj.GyroBuffer, 1) >= 2
+                % Interpolasi eksak ke timestamp Accelerometer (mengatasi beda jumlah sampel accellog vs angvellog!)
+                gyrSlice = interp1(obj.GyroBuffer(:, 1), obj.GyroBuffer(:, 2:4), tSlice, 'linear', 'extrap');
+            else
+                gyrSlice = repmat(obj.GyroBuffer(1, 2:4), numel(tSlice), 1);
+            end
+        end
+
+        function latestGPS = buildGPSPacketStruct(~, lat, lon, tPos, spd, crs, alt, hacc)
+            latestGPS = [];
+            if isempty(lat)
+                return;
+            end
+            spdVal = NaN;
+            if ~isempty(spd), spdVal = double(spd(end)); end
+            crsVal = NaN;
+            if ~isempty(crs), crsVal = double(crs(end)); end
+            velENU = [];
+            if isfinite(spdVal) && spdVal >= 0 && isfinite(crsVal)
+                velENU = [spdVal * sin(deg2rad(crsVal)), spdVal * cos(deg2rad(crsVal)), 0.0];
+            elseif isfinite(spdVal) && spdVal < 0.25
+                velENU = [0.0, 0.0, 0.0];
+            end
+            haccVal = 5.0;
+            if ~isempty(hacc) && isfinite(hacc(end)), haccVal = double(hacc(end)); end
+            altVal = 0.0;
+            if ~isempty(alt) && isfinite(alt(end)), altVal = double(alt(end)); end
+            latestGPS = struct( ...
+                'Timestamp', double(tPos(end)), ...
+                'Latitude', double(lat(end)), ...
+                'Longitude', double(lon(end)), ...
+                'Altitude', altVal, ...
+                'HorizAccuracy', haccVal, ...
+                'SpeedMPS', spdVal, ...
+                'CourseDeg', crsVal, ...
+                'VelocityENU', velENU);
         end
 
         function [tSec, vals] = parseIPWebcamSensorField(~, sJson, fieldName)

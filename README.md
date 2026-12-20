@@ -6,13 +6,15 @@ Implementasi modular *end-to-end* untuk **MathWorks Excellence in Innovation —
 
 ## Status Verifikasi & Batasan yang Diketahui (Jujur & Transparan)
 
-* **Sudah Terverifikasi (Simulasi Terkontrol di MATLAB R2025b — 11/11 Tes Ketat Lulus):**
-  * Kalibrasi IMU 6-posisi (*IEEE Tumble* untuk bias 3-sumbu & faktor skala) + *Overlapping Allan Variance* (`allanvar`).
-  * Estimasi *time-offset* Kamera–IMU berbasis *cross-correlation* aliran optik vs giroskop (`< 30 ms` error pada gerakan eksitasi bervariasi).
-  * Indoor Robust Visual SLAM (`monovslam` + filter objek bergerak *3D Epipolar RANSAC* + evaluasi ATE eksak pada `viewIds` asli tanpa kebocoran *Ground Truth*).
-  * Optimasi `poseGraph3D` + `optimizePoseGraph` (NAV + orientasi SFTT yang dikonversi ke frame kamera) yang terverifikasi menurunkan *drift* kumulatif secara kuantitatif.
-  * Penyatuan peta *crowdsourced* dari **dua sesi VSLAM nyata** (`pcregistericp` + `pcmerge`, tanpa mencampur titik *Ground Truth*).
-  * Outdoor 15-State Error-State EKF (IMU + GPS + Magnetometer dengan kalibrasi *hard-iron* & deklinasi + ZUPT + *multipath gating*) pada skenario simulasi *GPS outage* 14 detik.
+* **Sudah Terverifikasi (Simulasi Terkontrol di MATLAB R2025b — 15/15 Tes Ketat Lulus):**
+  * Kalibrasi IMU 6-posisi (*IEEE Tumble* untuk bias 3-sumbu & faktor skala) + *Overlapping Allan Variance* (`allanvar`) + deteksi otomatis *Virtual / Software-Fused Gyroscope* (anisotropi noise sumbu Z vs X/Y).
+  * Estimasi *time-offset* Kamera–IMU berbasis *overlap-normalized Pearson cross-correlation* aliran optik vs giroskop (`< 30 ms` error baik pada delay milidetik maupun jeda tombol multi-detik).
+  * **Near-Real-Time Sync Buffer (`NearRealTimeSyncBuffer.m`, delay `<= 5,0 detik`):** menyelaraskan video lokal ber-FPS tinggi (20–30 FPS) dengan paket IMU/GPS 100 Hz dari MathWorks Cloud yang memiliki latensi ~2–3 detik (`100%` paket tersinkronisasi).
+  * **Fusi Video Kamera Bawaan HP (`.mp4`) + `sensorlog_*.mat` MATLAB Mobile (`video_plus_sensorlog`):** 100% tanpa aplikasi pihak ketiga, otomatis menyelaraskan selisih waktu pencet tombol rekam kamera vs tombol Start MATLAB Mobile.
+  * Indoor Robust Visual SLAM (`monovslam` + filter objek bergerak *3D Epipolar RANSAC* + *Virtual-Gyro VIO Auto-Guard* + intrinsik portrait isotropik + evaluasi ATE eksak pada `viewIds` asli tanpa kebocoran *Ground Truth*).
+  * Optimasi `poseGraph3D` + `optimizePoseGraph` (NAV + orientasi SFTT yang dikonversi ke frame kamera) yang terverifikasi menurunkan *drift* kumulatif `-93%`.
+  * Penyatuan peta *crowdsourced* dari **dua sesi VSLAM nyata** dengan registrasi ICP 2-tahap (*Coarse Point-to-Point* → *Fine Point-to-Plane* + `pcmerge`, tanpa mencampur titik *Ground Truth*).
+  * Outdoor 15-State Error-State EKF dengan **Gravity-Tilt Roll/Pitch Lock**, **Ferromagnetic Anomaly Gating**, **GPS Pseudo-Velocity Damping**, dan **Anti-Lockout ZUPT** (terbukti memangkas *zig-zag drift* patologi *virtual-gyro* saat rotasi tangan 3D dari `~194 m` menjadi `~3,1 m` atau **-98%**, sekaligus mempertahankan akurasi `2,61 m` saat *GPS outage* terowongan 14 detik).
   * Ekspor 3D Point Cloud (`.ply`, `.pcd`, trajektori TUM) + peta navigasi 2D (`occupancyMap` + `plannerAStarGrid`) + *loader* dataset publik **EuRoC MAV** & **TUM RGB-D** serta *timetable* `sensorlog_*.mat` MATLAB Mobile.
 * **Sudah Terverifikasi pada Perangkat Keras Nyata (`Infinix SMART 9` + MATLAB R2025b + `ML_ANDROID_SENSORS`):**
   * Koneksi *live* langsung `mobiledev` via MathWorks Cloud (tanpa `connector on` yang sudah dihentikan pada Desktop MATLAB).
@@ -30,7 +32,7 @@ Implementasi modular *end-to-end* untuk **MathWorks Excellence in Innovation —
 
 | Syarat / Variasi Resmi MathWorks #213 | Implementasi di Repositori Ini |
 | :--- | :--- |
-| **Step 1:** Streaming data dari **MATLAB Mobile** & **webcam**, independen dari sumber streaming | [`MobileStreamManager.m`](src/streaming/MobileStreamManager.m) — Native `mobiledev` + `camera(m,'back')`, `sensorlog_*.mat` MATLAB Drive, Hybrid `MATLAB Mobile + Webcam/IPCam`, *loader* **EuRoC MAV** & **TUM RGB-D**, Replay `.mat`, & Simulator 3D |
+| **Step 1:** Streaming data dari **MATLAB Mobile** & **webcam**, independen dari sumber streaming | [`MobileStreamManager.m`](src/streaming/MobileStreamManager.m) & [`NearRealTimeSyncBuffer.m`](src/streaming/NearRealTimeSyncBuffer.m) — Native `mobiledev` + `camera(m,'back')`, Video Kamera Bawaan HP (`.mp4`) + `sensorlog_*.mat` Auto-Sync, Hybrid Near-Real-Time Buffer (`<= 5s`), *loader* **EuRoC MAV** & **TUM RGB-D**, Replay `.mat`, & Simulator 3D |
 | **Step 2:** Kalibrasi sensor (Kamera + IMU + Time-Sync) | [`captureCalibrationImages.m`](src/calibration/captureCalibrationImages.m), [`calibrateMobileCamera.m`](src/calibration/calibrateMobileCamera.m), [`calibrateIMU6Position.m`](src/calibration/calibrateIMU6Position.m), [`calibrateMobileIMU.m`](src/calibration/calibrateMobileIMU.m), [`estimateCamIMUExtrinsics.m`](src/calibration/estimateCamIMUExtrinsics.m) |
 | **Step 3:** Integrasi **CVT + NAV (`optimizePoseGraph`) + SFTT** untuk Robust Visual SLAM | [`RobustIndoorVSLAM.m`](src/vslam_indoor/RobustIndoorVSLAM.m) + [`DynamicObjectFilter.m`](src/vslam_indoor/DynamicObjectFilter.m) (**CVT**), [`MultiSensorPoseGraphSLAM.m`](src/vslam_indoor/MultiSensorPoseGraphSLAM.m) (**NAV `poseGraph3D` + `optimizePoseGraph` + SFTT `imufilter`**), [`OutdoorEKFFusion.m`](src/fusion_outdoor/OutdoorEKFFusion.m) (**15-State ES-EKF + Hard-Iron Mag + ZUPT**) |
 | **Step 4:** Ekspor peta hasil ke **3D Point Cloud** | [`PointCloudExporter.m`](src/mapping_nav/PointCloudExporter.m) (`pcdenoise`, pewarnaan elevasi, ekspor `.ply`, `.pcd`, & trajektori TUM) |
@@ -48,16 +50,19 @@ startup_project;
 % 1. Buka Aplikasi GUI Dashboard (Default: Native MATLAB Mobile)
 RobustVSLAMApp
 
-% 2. Jalankan Seluruh 11 Pengujian Otomatis Ketat
+% 2. Jalankan Seluruh 15 Pengujian Otomatis Ketat
 run_all_tests;
 
-% 3. Jalankan Benchmark Simulasi 5-Langkah Challenge #213 (Zero Ground-Truth Leak)
+% 3. Jalankan Benchmark Simulasi 5-Langkah Challenge #213 & Benchmark Perbaikan Hardware
 report = run_challenge213_workflow();
+hwReport = demo_hardware_fixes_and_innovations();
 
-% 4. Live Streaming Langsung dari Aplikasi MATLAB Mobile di HP Android
+% 4. Live Streaming & Mode Video Bawaan dari Aplikasi MATLAB Mobile di HP Android
 demo_live_matlab_mobile('imu_calibration', 60);
-demo_live_matlab_mobile('indoor_vslam', 120);
-demo_live_matlab_mobile('outdoor_ekf', 100);
+demo_live_matlab_mobile('outdoor_ekf', 80);
+demo_live_matlab_mobile('indoor_vslam', 25);
+demo_live_matlab_mobile('hybrid_buffered', 150, 'http://192.168.43.1:8080', 2.5);
+demo_live_matlab_mobile('video_sensorlog', {'D:\rekaman_hp.mp4', 'D:\sensorlog_1.mat'});
 
 % 5. Uji pada Dataset Publik Dunia Nyata (TUM RGB-D atau EuRoC MAV)
 % mgr = MobileStreamManager('tum_rgbd_folder');   mgr.connect('D:\datasets\rgbd_dataset_freiburg1_xyz');

@@ -122,20 +122,36 @@ function imuCalib = calibrateMobileIMU(accelReadings, gyroReadings, sampleRate, 
         end
     end
 
+    % Deteksi otomatis karakteristik Virtual / Software-Fused Gyroscope
+    % (umum pada HP Android entry-level tanpa chip MEMS gyro fisik, mis. Infinix SMART 9:
+    %  noise sumbu X/Y sangat kecil dari akselerometer, sedangkan sumbu Z >35x lebih besar dari magnetometer)
+    gyrAnisotropyRatio = max(gyrWhiteDensity) / max(min(gyrWhiteDensity), 1e-9);
+    isVirtualGyro = (gyrAnisotropyRatio > 35.0) || ...
+                    (min(gyrWhiteDensity(1:2)) < 2.0e-5 && gyrWhiteDensity(3) > 5.0e-4);
+    if isVirtualGyro
+        hwNote = sprintf(['Virtual/Software-Fused Gyroscope terdeteksi (anisotropi noise %.1fx). ', ...
+            'Disarankan Visual-Only VSLAM + Gravity-Locked ES-EKF.'], gyrAnisotropyRatio);
+    else
+        hwNote = sprintf('Physical 3-Axis MEMS IMU terdeteksi (anisotropi noise %.1fx).', gyrAnisotropyRatio);
+    end
+
     imuCalib = struct();
-    imuCalib.SampleRate            = sampleRate;
-    imuCalib.FactorIMUParams       = imuParamsObj;
-    imuCalib.CameraToIMUTransform  = camToImuTform;
-    imuCalib.GyroBias              = gyroBias;
-    imuCalib.AccelBias             = accelBias;
-    imuCalib.EstimatedTiltDeg      = rad2deg([estRollRad, estPitchRad]);
-    imuCalib.GravityVectorSensor   = gravityInSensor;
+    imuCalib.SampleRate             = sampleRate;
+    imuCalib.FactorIMUParams        = imuParamsObj;
+    imuCalib.CameraToIMUTransform   = camToImuTform;
+    imuCalib.GyroBias               = gyroBias;
+    imuCalib.AccelBias              = accelBias;
+    imuCalib.EstimatedTiltDeg       = rad2deg([estRollRad, estPitchRad]);
+    imuCalib.GravityVectorSensor    = gravityInSensor;
     imuCalib.AccelWhiteNoiseDensity = accWhiteDensity;
     imuCalib.GyroWhiteNoiseDensity  = gyrWhiteDensity;
     imuCalib.AccelBiasInstability   = accBiasInstab;
     imuCalib.GyroBiasInstability    = gyrBiasInstab;
     imuCalib.AccelRandomWalk        = accRandomWalk;
     imuCalib.GyroRandomWalk         = gyrRandomWalk;
+    imuCalib.GyroAnisotropyRatio    = gyrAnisotropyRatio;
+    imuCalib.IsVirtualGyroSuspected = logical(isVirtualGyro);
+    imuCalib.SensorHardwareNote     = hwNote;
     imuCalib.AccelNoiseCov          = accelNoiseCov;
     imuCalib.GyroNoiseCov           = gyroNoiseCov;
     imuCalib.AccelBiasNoiseCov      = accelBiasNoiseCov;

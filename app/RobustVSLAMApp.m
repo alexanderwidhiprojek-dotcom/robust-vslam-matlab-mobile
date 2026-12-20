@@ -23,6 +23,7 @@ classdef RobustVSLAMApp < matlab.apps.AppBase
         SourceDropDown          matlab.ui.control.DropDown
         IPURLEdit               matlab.ui.control.EditField
         ReplayFileEdit          matlab.ui.control.EditField
+        BufferDelayField        matlab.ui.control.NumericEditField
         ConnectBtn              matlab.ui.control.Button
         PreviewStepBtn          matlab.ui.control.Button
         RecordStartBtn          matlab.ui.control.Button
@@ -154,6 +155,8 @@ classdef RobustVSLAMApp < matlab.apps.AppBase
                         app.StreamMgr.connect(app.ReplayFileEdit.Value);
                     case '3. Hybrid: MATLAB Mobile + Webcam/IPCam'
                         app.StreamMgr.SourceMode = 'hybrid_mobiledev_ipcam';
+                        app.StreamMgr.BufferDelaySec = app.BufferDelayField.Value;
+                        app.StreamMgr.MaxBufferDelaySec = 5.0;
                         app.StreamMgr.connect(app.IPURLEdit.Value);
                     case '4. Replay Rekaman Sesi (.mat)'
                         app.StreamMgr.SourceMode = 'replay_session';
@@ -162,6 +165,9 @@ classdef RobustVSLAMApp < matlab.apps.AppBase
                         app.StreamMgr.SourceMode = 'synthetic_demo';
                         app.StreamMgr.SyntheticScenario = 'indoor';
                         app.StreamMgr.connect();
+                    case '6. Video Kamera HP (.mp4) + Sensorlog (.mat)'
+                        app.StreamMgr.SourceMode = 'video_plus_sensorlog';
+                        app.StreamMgr.connect(app.ReplayFileEdit.Value);
                 end
                 app.setStatus(app.StreamMgr.StatusMessage, [0.18, 0.80, 0.44]);
                 app.onPreviewFramesPushed();
@@ -705,8 +711,8 @@ classdef RobustVSLAMApp < matlab.apps.AppBase
 
             p1 = uipanel(g1, 'Title', 'Koneksi MATLAB Mobile & Perekam Sesi');
             p1.Layout.Row = [1, 2]; p1.Layout.Column = 1;
-            pg1 = uigridlayout(p1, [11, 1]);
-            pg1.RowHeight = {22, 30, 22, 28, 22, 28, 34, 34, 34, 34, 34};
+            pg1 = uigridlayout(p1, [13, 1]);
+            pg1.RowHeight = {20, 28, 20, 26, 20, 26, 20, 26, 32, 32, 32, 32, 32};
 
             uilabel(pg1, 'Text', 'Pilih Mode Sumber (Utama: MATLAB Mobile):', 'FontWeight', 'bold');
             app.SourceDropDown = uidropdown(pg1, 'Items', { ...
@@ -714,11 +720,14 @@ classdef RobustVSLAMApp < matlab.apps.AppBase
                 '2. MATLAB Mobile Sensorlog (.mat MATLAB Drive)', ...
                 '3. Hybrid: MATLAB Mobile + Webcam/IPCam', ...
                 '4. Replay Rekaman Sesi (.mat)', ...
-                '5. Synthetic 3D Demo (Tanpa HP)'});
-            uilabel(pg1, 'Text', 'File Sensorlog MATLAB Drive / Replay (.mat):');
-            app.ReplayFileEdit = uieditfield(pg1, 'text', 'Value', '', 'Placeholder', 'Contoh: C:\Users\...\MATLAB Drive\MobileSensorData\sensorlog_1.mat');
+                '5. Synthetic 3D Demo (Tanpa HP)', ...
+                '6. Video Kamera HP (.mp4) + Sensorlog (.mat)'});
+            uilabel(pg1, 'Text', 'Sensorlog / Replay (.mat) atau "video.mp4;sensorlog.mat":');
+            app.ReplayFileEdit = uieditfield(pg1, 'text', 'Value', '', 'Placeholder', 'Contoh: video.mp4;sensorlog_1.mat');
             uilabel(pg1, 'Text', 'Opsional Hybrid Webcam / URL IPCam:');
             app.IPURLEdit = uieditfield(pg1, 'text', 'Value', 'webcam');
+            uilabel(pg1, 'Text', 'Buffer Near-Real-Time Hybrid [0 - 5 detik]:');
+            app.BufferDelayField = uieditfield(pg1, 'numeric', 'Value', 2.5, 'Limits', [0, 5.0]);
 
             app.ConnectBtn     = uibutton(pg1, 'push', 'Text', 'Connect & Preview Stream', 'ButtonPushedFcn', @app.onConnectPushed, 'BackgroundColor', [0.15, 0.48, 0.85], 'FontColor', [1 1 1], 'FontWeight', 'bold');
             app.PreviewStepBtn = uibutton(pg1, 'push', 'Text', 'Ambil 10 Paket Berikutnya', 'ButtonPushedFcn', @app.onPreviewFramesPushed);

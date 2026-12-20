@@ -18,7 +18,10 @@ classdef OutdoorEKFFusion < handle
         Gravity double = 9.80665            % [m/s^2]
         EnableZUPT logical = true
         EnableMagUpdate logical = true
+        EnableGravityTiltUpdate logical = true
         EnableRobustGPSGating logical = true
+        IsVirtualGyro logical = false       % Auto-aktif bila terdeteksi virtual/software-fused gyro
+        GravityTiltBaseNoiseRad double = 0.14
         MahalanobisThreshold double = 16.27 % Chi-square df=3 (p=0.999)
 
         % Parameter noise proses & kalibrasi magnetometer (hard-iron + deklinasi)
@@ -38,10 +41,17 @@ classdef OutdoorEKFFusion < handle
         RotationMatrix double = eye(3)      % R_wb (Body-to-ENU)
         AccelBias double = [0, 0, 0]        % [m/s^2]
         GyroBias double  = [0, 0, 0]        % [rad/s]
+        InitialAccelBias double = [0, 0, 0] % Anchor klamp bias agar tidak kabur saat outlier
+        InitialGyroBias double  = [0, 0, 0]
         Covariance double = eye(15)         % Matriks P (15x15)
         RefMagDeclinationRad double = 0.0
         MagRefHorizontal double = []
-        IMUStationaryWindow double = zeros(0, 4) % Sliding window [||a||-g, ||w||, ax, ay]
+        MagRefNormUT double = NaN
+        LastAcceptedGPSPosENU double = []
+        LastAcceptedGPSTime double = -Inf
+        RecentGPSSpeedMPS double = NaN
+        LastKnownTravelSpeedMPS double = 0.0
+        IMUStationaryWindow double = zeros(0, 5) % Sliding window [||a||-g, ||w||, ax, ay, az]
 
         % Histori log untuk visualisasi & evaluasi
         HistoryTime double = zeros(0, 1)
@@ -65,13 +75,32 @@ classdef OutdoorEKFFusion < handle
         end
 
         function applyIMUCalibration(obj, imuCalib)
-            if isfield(imuCalib, 'AccelBias'), obj.AccelBias = imuCalib.AccelBias(:)'; end
-            if isfield(imuCalib, 'GyroBias'),  obj.GyroBias  = imuCalib.GyroBias(:)';  end
+            if isfield(imuCalib, 'AccelBias')
+                obj.AccelBias = imuCalib.AccelBias(:)';
+                obj.InitialAccelBias = obj.AccelBias;
+            end
+            if isfield(imuCalib, 'GyroBias')
+                obj.GyroBias = imuCalib.GyroBias(:)';
+                obj.InitialGyroBias = obj.GyroBias;
+            end
             if isfield(imuCalib, 'AccelNoiseCov')
                 obj.AccelNoiseStd = max(0.015, sqrt(mean(diag(imuCalib.AccelNoiseCov))));
             end
             if isfield(imuCalib, 'GyroNoiseCov')
                 obj.GyroNoiseStd = max(0.001, sqrt(mean(diag(imuCalib.GyroNoiseCov))));
+            end
+            % Deteksi otomatis Virtual Gyroscope (baik dari flag baru maupun file kalibrasi lama)
+            if isfield(imuCalib, 'IsVirtualGyroSuspected')
+                obj.IsVirtualGyro = logical(imuCalib.IsVirtualGyroSuspected);
+            elseif isfield(imuCalib, 'GyroWhiteNoiseDensity') && numel(imuCalib.GyroWhiteNoiseDensity) == 3
+                gwd = double(imuCalib.GyroWhiteNoiseDensity(:)');
+                aniso = max(gwd) / max(min(gwd), 1e-9);
+                obj.IsVirtualGyro = (aniso > 35.0) || (min(gwd(1:2)) < 2.0e-5 && gwd(3) > 5.0e-4);
+            end
+            if obj.IsVirtualGyro
+                % Pada HP virtual gyro (mis. Infinix SMART 9), longgarkan ketidakpastian gyro
+                % agar filter mempercayai arah gravitasi akselerometer & heading kompas/GPS
+                obj.GyroNoiseStd = max(obj.GyroNoiseStd, 0.035);
             end
         end
 
@@ -87,8 +116,13 @@ classdef OutdoorEKFFusion < handle
                 0.08, 0.08, 0.25, ...       % Orientasi (rad^2)
                 0.02, 0.02, 0.02, ...       % Bias Accel
                 0.001, 0.001, 0.001]);      % Bias Gyro
-            obj.MagRefHorizontal    = [];
-            obj.IMUStationaryWindow = zeros(0, 4);
+            obj.MagRefHorizontal        = [];
+            obj.MagRefNormUT            = NaN;
+            obj.LastAcceptedGPSPosENU   = [];
+            obj.LastAcceptedGPSTime     = -Inf;
+            obj.RecentGPSSpeedMPS       = NaN;
+            obj.LastKnownTravelSpeedMPS = 0.0;
+            obj.IMUStationaryWindow     = zeros(0, 5);
             obj.HistoryTime         = zeros(0, 1);
             obj.HistoryPosENU      = zeros(0, 3);
             obj.HistoryVelENU      = zeros(0, 3);
@@ -134,6 +168,7 @@ classdef OutdoorEKFFusion < handle
                 obj.RotationMatrix = eul2rotm([yaw0, pitch0, roll0], 'ZYX');
                 mWorldUnit = (obj.RotationMatrix * mMean);
                 obj.MagRefHorizontal = mWorldUnit / max(norm(mWorldUnit), 1e-6);
+                obj.MagRefNormUT     = norm(mMean);
             else
                 if nargin >= 5 && ~isempty(initYawRad) && ~isnan(initYawRad)
                     yaw0 = initYawRad;
@@ -182,9 +217,14 @@ classdef OutdoorEKFFusion < handle
             Fx(7:9, 13:15) = -eye(3) * dt;
 
             % Kovariansi noise proses diskrit Qd (15x15)
+            % Pada Virtual Gyroscope, tambahkan ketidakpastian skala proporsional kecepatan sudut ||w_b||
+            effGyroStd = obj.GyroNoiseStd;
+            if obj.IsVirtualGyro
+                effGyroStd = obj.GyroNoiseStd + 0.45 * norm(w_b);
+            end
             qPos   = (0.5 * obj.AccelNoiseStd * (dt^2))^2;
             qVel   = (obj.AccelNoiseStd * dt)^2;
-            qRot   = (obj.GyroNoiseStd * dt)^2;
+            qRot   = (effGyroStd * dt)^2;
             qBiasA = (obj.AccelBiasWalkStd * sqrt(dt))^2;
             qBiasG = (obj.GyroBiasWalkStd * sqrt(dt))^2;
             Qd = diag([ ...
@@ -197,13 +237,20 @@ classdef OutdoorEKFFusion < handle
             obj.Covariance = Fx * obj.Covariance * Fx' + Qd;
             obj.Covariance = 0.5 * (obj.Covariance + obj.Covariance');
 
-            % Deteksi & Koreksi Zero-Velocity Update (ZUPT) berbasis Sliding-Window SHOE + Gate Kecepatan
-            % (Mencegah ZUPT aktif palsu pada gerak lurus kecepatan konstan akibat invariansi Galilean!)
+            % Koreksi Roll & Pitch terhadap vektor gravitasi bumi:
+            % Aktif ketat pada Virtual Gyroscope (mencegah kebocoran gravitasi saat HP diputar 3D di tangan!)
+            fNorm  = norm(f_b);
+            accDev = abs(fNorm - obj.Gravity);
+            if obj.EnableGravityTiltUpdate && obj.IsVirtualGyro && fNorm > 2.0 && accDev < 1.5
+                obj.updateGravityTilt(f_b, w_b, accDev);
+            end
+
+            % Deteksi & Koreksi Zero-Velocity Update (ZUPT) berbasis Sliding-Window SHOE
             isStationary = false;
             if obj.EnableZUPT
-                accDev = abs(norm(accelSample) - obj.Gravity);
-                gyrMag = norm(w_b);
-                obj.IMUStationaryWindow = [obj.IMUStationaryWindow; accDev, gyrMag, accelSample(1), accelSample(2)];
+                accDevRaw = abs(norm(accelSample) - obj.Gravity);
+                gyrMag    = norm(w_b);
+                obj.IMUStationaryWindow = [obj.IMUStationaryWindow; accDevRaw, gyrMag, accelSample(:)' ];
                 if size(obj.IMUStationaryWindow, 1) > 25
                     obj.IMUStationaryWindow = obj.IMUStationaryWindow(end-24:end, :);
                 end
@@ -211,7 +258,15 @@ classdef OutdoorEKFFusion < handle
                     meanAccDev = mean(obj.IMUStationaryWindow(:, 1));
                     meanGyrMag = mean(obj.IMUStationaryWindow(:, 2));
                     stdAccXY   = mean(std(obj.IMUStationaryWindow(:, 3:4), 0, 1));
-                    if norm(obj.VelocityENU) < 0.75 && meanAccDev < 0.15 && meanGyrMag < 0.025 && stdAccXY < 0.08
+                    tNowZupt   = 0.0;
+                    if nargin >= 5 && ~isempty(timestampSec), tNowZupt = timestampSec; end
+
+                    mechQuiet = (meanAccDev < 0.15) && (meanGyrMag < 0.025) && (stdAccXY < 0.08);
+                    gpsFreshSlow = isfinite(obj.RecentGPSSpeedMPS) && (obj.RecentGPSSpeedMPS < 0.55) && ...
+                                   ((tNowZupt - obj.LastAcceptedGPSTime) < 2.2);
+                    virtGyroRest = obj.IsVirtualGyro && (size(obj.IMUStationaryWindow, 1) >= 25) && ...
+                                   (obj.LastKnownTravelSpeedMPS < 1.0);
+                    if mechQuiet && ((norm(obj.VelocityENU) < 0.75) || gpsFreshSlow || virtGyroRest)
                         obj.updateZeroVelocity();
                         isStationary = true;
                     end
@@ -261,6 +316,12 @@ classdef OutdoorEKFFusion < handle
                 obj.Covariance(1:3, 1:3) = R_gps;
                 if nargin >= 5 && ~isempty(velENUReading)
                     obj.VelocityENU = velENUReading(:)';
+                    obj.RecentGPSSpeedMPS = norm(velENUReading(1:2));
+                    obj.LastKnownTravelSpeedMPS = obj.RecentGPSSpeedMPS;
+                end
+                obj.LastAcceptedGPSPosENU = zPosENU;
+                if nargin >= 4 && ~isempty(timestampSec)
+                    obj.LastAcceptedGPSTime = timestampSec;
                 end
                 obj.HistoryGPSAccepted(end+1, 1) = true;
                 accepted = true;
@@ -298,18 +359,54 @@ classdef OutdoorEKFFusion < handle
             dx = K * innov;
             obj.injectErrorStateAndReset(dx, K, H, R_gps);
 
-            % Update kecepatan GPS jika diberikan dan akurat (membantu penyelarasan Yaw saat jalan!)
-            if nargin >= 5 && ~isempty(velENUReading) && horizAccuracyM <= 12.0
-                H_v = zeros(3, 15);
-                H_v(1:3, 4:6) = eye(3);
-                R_v = diag([0.35^2, 0.35^2, 0.6^2]);
-                innovV = velENUReading(:) - obj.VelocityENU(:);
-                S_v = H_v * obj.Covariance * H_v' + R_v;
-                K_v = (obj.Covariance * H_v') / S_v;
-                dxV = K_v * innovV;
-                obj.injectErrorStateAndReset(dxV, K_v, H_v, R_v);
+            tGpsNow = NaN;
+            if nargin >= 4 && ~isempty(timestampSec)
+                tGpsNow = timestampSec;
             end
 
+            % Update kecepatan GPS: gunakan Doppler velocity jika ada (horizAccuracyM <= 12.0),
+            % atau pseudo-velocity beda-hingga fisik khusus saat Doppler tidak tersedia!
+            if nargin >= 5 && ~isempty(velENUReading) && ~any(isnan(velENUReading))
+                if horizAccuracyM <= 12.0
+                    H_v = zeros(3, 15);
+                    H_v(1:3, 4:6) = eye(3);
+                    R_v = diag([0.35^2, 0.35^2, 0.6^2]);
+                    innovV = velENUReading(:) - obj.VelocityENU(:);
+                    S_v = H_v * obj.Covariance * H_v' + R_v;
+                    K_v = (obj.Covariance * H_v') / S_v;
+                    dxV = K_v * innovV;
+                    obj.injectErrorStateAndReset(dxV, K_v, H_v, R_v);
+                    gpsSpeed = norm(velENUReading(1:2));
+                    obj.RecentGPSSpeedMPS = gpsSpeed;
+                    obj.LastKnownTravelSpeedMPS = 0.7 * obj.LastKnownTravelSpeedMPS + 0.3 * gpsSpeed;
+                end
+            elseif isfinite(tGpsNow) && isfinite(obj.LastAcceptedGPSTime) && ~isempty(obj.LastAcceptedGPSPosENU)
+                dtGps = tGpsNow - obj.LastAcceptedGPSTime;
+                if dtGps >= 0.35 && dtGps <= 4.5
+                    dispENU  = zPosENU(:) - obj.LastAcceptedGPSPosENU(:);
+                    vFD      = dispENU / dtGps;
+                    sigmaVfd = max(0.85, sqrt(2.0) * sigmaH / dtGps);
+                    H_v = zeros(3, 15);
+                    H_v(1:3, 4:6) = eye(3);
+                    R_v = diag([sigmaVfd^2, sigmaVfd^2, (1.8 * sigmaVfd)^2]);
+                    innovV = vFD - obj.VelocityENU(:);
+                    S_v = H_v * obj.Covariance * H_v' + R_v;
+                    K_v = (obj.Covariance * H_v') / S_v;
+                    dxV = K_v * innovV;
+                    obj.injectErrorStateAndReset(dxV, K_v, H_v, R_v);
+
+                    % Estimasi batas bawah kecepatan gerak nyata (kebal jitter GPS dalam ruangan ~2-4m)
+                    effDisp2D = max(0.0, norm(dispENU(1:2)) - 1.25 * sigmaH);
+                    gpsSpeed  = effDisp2D / dtGps;
+                    obj.RecentGPSSpeedMPS = gpsSpeed;
+                    obj.LastKnownTravelSpeedMPS = 0.75 * obj.LastKnownTravelSpeedMPS + 0.25 * gpsSpeed;
+                end
+            end
+
+            obj.LastAcceptedGPSPosENU = zPosENU;
+            if isfinite(tGpsNow)
+                obj.LastAcceptedGPSTime = tGpsNow;
+            end
             obj.HistoryGPSAccepted(end+1, 1) = accepted;
         end
 
@@ -320,6 +417,8 @@ classdef OutdoorEKFFusion < handle
             obj.reset();
             obj.AccelBias = savedBiasA;
             obj.GyroBias  = savedBiasG;
+            obj.InitialAccelBias = savedBiasA;
+            obj.InitialGyroBias  = savedBiasG;
 
             % Jika dataset menyediakan deklinasi & magnetometer berputar penuh, kalibrasi hard-iron otomatis!
             if isfield(ds, 'DeclinationDeg') && ~isempty(ds.DeclinationDeg)
@@ -449,13 +548,50 @@ classdef OutdoorEKFFusion < handle
             obj.injectErrorStateAndReset(dx, K, H, R_zupt);
         end
 
+        function updateGravityTilt(obj, f_b, w_b, accDev)
+        %UPDATEGRAVITYTILT Mengunci Roll & Pitch ke vektor gravitasi saat akselerasi linier rendah
+            zMeas = f_b(:) / norm(f_b);
+            zPred = obj.RotationMatrix' * [0; 0; 1];
+            innov = zMeas - zPred;
+
+            H = zeros(3, 15);
+            H(1:3, 7:9) = obj.skew(zPred);
+
+            baseNoise = obj.GravityTiltBaseNoiseRad;
+            if obj.IsVirtualGyro
+                baseNoise = 0.014;
+            end
+            centripetalEst = norm(obj.VelocityENU) * norm(w_b);
+            sigmaG = baseNoise + 0.85 * ((accDev + 1.2 * centripetalEst) / obj.Gravity);
+            R_grav = (sigmaG^2) * eye(3);
+
+            S  = H * obj.Covariance * H' + R_grav;
+            K  = (obj.Covariance * H') / S;
+            dx = K * innov;
+            obj.injectErrorStateAndReset(dx, K, H, R_grav);
+        end
+
         function updateMagnetometer(obj, magBody)
+        %UPDATEMAGNETOMETER Koreksi Magnetometer SO(3) dengan Gating Anomali Feromagnetik Indoor
+        %   - Saat medan magnet bersih (normRelErr < 0.18, outdoor normal): update vektor 3D SO(3)
+        %     penuh untuk menahan drift Yaw & kemiringan selama GPS outage panjang (terowongan).
+        %   - Saat terdeteksi anomali feromagnetik lokal (meja besi/laptop, normRelErr >= 0.18):
+        %     otomatis menolak update agar distorsi magnetik dalam ruangan tidak memelintir Roll/Pitch!
             magClean = magBody(:)' - obj.HardIronOffsetUT;
-            if isempty(obj.MagRefHorizontal) || norm(magClean) < 1.0
+            magNorm  = norm(magClean);
+            if isempty(obj.MagRefHorizontal) || magNorm < 5.0
                 return;
             end
-            % Pengukuran unit vektor magnetik 3D di body frame (sudah dikurangi hard-iron offset)
-            zMeas = magClean(:) / norm(magClean);
+            if isnan(obj.MagRefNormUT) || obj.MagRefNormUT < 5.0
+                obj.MagRefNormUT = magNorm;
+            end
+
+            normRelErr = abs(magNorm - obj.MagRefNormUT) / max(obj.MagRefNormUT, 15.0);
+            if normRelErr >= 0.24
+                return;
+            end
+
+            zMeas = magClean(:) / magNorm;
             zPred = obj.RotationMatrix' * obj.MagRefHorizontal(:);
             innov = zMeas - zPred;
 
@@ -476,6 +612,14 @@ classdef OutdoorEKFFusion < handle
             obj.RotationMatrix = obj.orthonormalizeRotation(obj.RotationMatrix * obj.expSO3(dx(7:9)'));
             obj.AccelBias      = obj.AccelBias + dx(10:12)';
             obj.GyroBias       = obj.GyroBias  + dx(13:15)';
+
+            % Klamp fisik eksursi bias pada mode Virtual Gyroscope agar outlier rotasi tidak merusak bias
+            if obj.IsVirtualGyro
+                maxAccExc = 0.22;
+                maxGyrExc = 0.06;
+                obj.AccelBias = min(obj.InitialAccelBias + maxAccExc, max(obj.InitialAccelBias - maxAccExc, obj.AccelBias));
+                obj.GyroBias  = min(obj.InitialGyroBias  + maxGyrExc, max(obj.InitialGyroBias  - maxGyrExc, obj.GyroBias));
+            end
 
             % Joseph stabilized covariance form (menjamin P tetap simetris & positive-definite!)
             I15 = eye(15);

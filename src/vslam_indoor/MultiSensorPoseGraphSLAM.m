@@ -196,26 +196,40 @@ classdef MultiSensorPoseGraphSLAM < handle
             ptA_ds = pcdownsample(ptA, 'gridAverage', obj.VoxelDownsampleSizeM);
             ptB_ds = pcdownsample(ptB_coarse, 'gridAverage', obj.VoxelDownsampleSizeM);
 
-            % Dua tahap registrasi ICP (Coarse Point-to-Point -> Fine Point-to-Plane)
-            % agar kebal terhadap noise normal pada point cloud sparse VSLAM & overlap parsial
+            % Registrasi ICP Multi-Start Point-to-Plane dengan estimasi normal pada cloud penuh (ptA)
+            % agar normal bidang dinding/lantai akurat dan tidak tertarik klaster fitur sparse!
             [tformP2P, ~, rmseP2P] = pcregistericp(ptB_ds, ptA_ds, ...
                 'Metric', 'pointToPoint', ...
-                'MaxIterations', 50, ...
+                'MaxIterations', 45, ...
                 'InlierRatio', 0.55);
 
             tformICP = tformP2P;
             icpRMSE  = rmseP2P;
-            if exist('pcnormals', 'file') > 0 && ptA_ds.Count >= 30 && ptB_ds.Count >= 30
-                ptA_norm = pointCloud(ptA_ds.Location, 'Normal', pcnormals(ptA_ds, min(14, ptA_ds.Count - 1)));
-                [tformP2L, ~, rmseP2L] = pcregistericp(ptB_ds, ptA_norm, ...
+            if exist('pcnormals', 'file') > 0 && ptA.Count >= 40 && ptB_ds.Count >= 30
+                % Hitung normal pada ptA penuh sebelum downsampling agar bidang dinding jauh lebih presisi
+                normalsFull = pcnormals(ptA, min(20, ptA.Count - 1));
+                ptA_fullNorm = pointCloud(ptA.Location, 'Normal', normalsFull);
+                ptA_norm = pcdownsample(ptA_fullNorm, 'gridAverage', obj.VoxelDownsampleSizeM);
+
+                % Kandidat 1: Point-to-Plane langsung dari penyelarasan awal (bebas bias tangensial P2P)
+                [tformL1, ~, rmseL1] = pcregistericp(ptB_ds, ptA_norm, ...
+                    'Metric', 'pointToPlane', ...
+                    'MaxIterations', 60, ...
+                    'InlierRatio', 0.60);
+
+                % Kandidat 2: Point-to-Plane diinisialisasi dari Coarse Point-to-Point
+                [tformL2, ~, rmseL2] = pcregistericp(ptB_ds, ptA_norm, ...
                     'Metric', 'pointToPlane', ...
                     'InitialTransform', tformP2P, ...
-                    'MaxIterations', 50, ...
-                    'InlierRatio', 0.55);
-                if isfinite(rmseP2L) && rmseP2L <= rmseP2P * 1.05 && ...
-                        norm(double(tformP2L.Translation) - double(tformP2P.Translation)) < 0.45
-                    tformICP = tformP2L;
-                    icpRMSE  = rmseP2L;
+                    'MaxIterations', 60, ...
+                    'InlierRatio', 0.60);
+
+                if isfinite(rmseL1) && (rmseL1 <= rmseL2 || ~isfinite(rmseL2))
+                    tformICP = tformL1;
+                    icpRMSE  = rmseL1;
+                elseif isfinite(rmseL2)
+                    tformICP = tformL2;
+                    icpRMSE  = rmseL2;
                 end
             end
 

@@ -121,9 +121,10 @@ classdef SyntheticEnvironmentGenerator < handle
             tCam    = (0:dtCam:tTotal)';
             tImu    = (0:dtImu:tTotal)';
 
-            % Gerakan eksitasi rotasi kaya frekuensi (seperti menggoyangkan HP untuk kalibrasi Kalibr!)
-            yawFn   = @(t) 0.22 * sin(2*pi*0.45*t) + 0.14 * sin(2*pi*1.15*t + 0.7);
-            pitchFn = @(t) 0.15 * sin(2*pi*0.65*t + 0.4) + 0.09 * cos(2*pi*1.45*t);
+            % Gerakan eksitasi rotasi aperiodik kaya frekuensi (amplop modulasi mencegah aliasing periodik pada lag > 1s!)
+            envFn   = @(t) (0.30 + 0.70 * exp(-0.5 * ((t - 0.42 * max(tTotal, 1.0)) / (0.24 * max(tTotal, 1.0))).^2));
+            yawFn   = @(t) envFn(t) .* (0.24 * sin(2*pi*0.43*t) + 0.16 * sin(2*pi*1.13*t + 0.7));
+            pitchFn = @(t) envFn(t) .* (0.17 * sin(2*pi*0.67*t + 0.4) + 0.10 * cos(2*pi*1.47*t));
 
             basePos = [1.85, 0.0, 1.35];
             % Kamera menghadap ke pusat ruangan (-X dunia)

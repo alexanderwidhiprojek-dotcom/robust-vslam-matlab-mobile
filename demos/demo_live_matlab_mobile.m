@@ -1,35 +1,30 @@
-function demo_live_matlab_mobile(operationMode, numStepsOrDuration)
-%DEMO_LIVE_MATLAB_MOBILE Skrip Utama 100% Native MATLAB Mobile (mobiledev)
-%   Menggunakan HANYA aplikasi resmi "MATLAB Mobile" di HP Android sesuai
-%   judul proyek MathWorks Challenge #213 ("Robust Visual SLAM Using MATLAB
-%   Mobile Sensor Streaming").
-%
-%   Persiapan di HP Android (Cukup Aplikasi MATLAB Mobile!):
-%     1. Install & buka aplikasi resmi "MATLAB Mobile" di HP Android.
-%     2. Login dengan akun MathWorks yang sama dengan MATLAB Desktop di Laptop
-%        (koneksi berlangsung otomatis via MathWorks Cloud, tanpa `connector on`).
-%     3. Di aplikasi MATLAB Mobile, buka menu "Sensors":
-%        - Masuk ke Settings pojok kanan atas -> pastikan "Stream to" = "MATLAB".
-%        - Untuk kamera: izinkan akses kamera untuk MATLAB Mobile.
-%
-%   3 Mode Operasi yang Tersedia:
-%     1. 'indoor_vslam'    : Live Camera + IMU dari MATLAB Mobile -> Robust VSLAM
-%                            + Dynamic Object Masking -> Ekspor .ply & Peta 2D A*
-%     2. 'outdoor_ekf'     : Live GPS + IMU + Kompas dari MATLAB Mobile ->
-%                            15-State Error-State EKF Real-Time (Posisi ENU + Roll/Pitch/Yaw)
-%     3. 'imu_calibration' : Letakkan HP diam di meja -> Kalibrasi Live IMU
-%                            (Allan Variance + Kompensasi Gravitasi 3D)
+function demo_live_matlab_mobile(operationMode, numStepsOrDuration, extraArg1, extraArg2)
+%DEMO_LIVE_MATLAB_MOBILE Skrip Utama Akuisisi & Pemetaan Live Berbasis MATLAB Mobile
+%   Mendukung 5 Mode Operasi:
+%     1. 'indoor_vslam'    : 100% Native MATLAB Mobile (camera + mobiledev) -> VSLAM -> .ply & A*
+%     2. 'outdoor_ekf'     : 100% Native MATLAB Mobile (GPS + IMU + Kompas) -> Gravity-Locked 15-State ES-EKF
+%     3. 'imu_calibration' : Kalibrasi Live IMU 60s (Allan Variance + Virtual-Gyro Detector)
+%     4. 'hybrid_buffered' : Live Near-Real-Time 20-30 FPS (MATLAB Mobile IMU/GPS + Wi-Fi/USB Cam + Buffer <= 5s)
+%     5. 'video_sensorlog' : 0 App Tambahan! Video Kamera Bawaan HP (.mp4) + sensorlog_*.mat MATLAB Mobile
 %
 %   Contoh pemanggilan di MATLAB Command Window:
-%     demo_live_matlab_mobile('indoor_vslam', 120);
-%     demo_live_matlab_mobile('outdoor_ekf', 90);
 %     demo_live_matlab_mobile('imu_calibration', 60);
+%     demo_live_matlab_mobile('outdoor_ekf', 80);
+%     demo_live_matlab_mobile('indoor_vslam', 25);
+%     demo_live_matlab_mobile('hybrid_buffered', 150, 'http://192.168.43.1:8080', 2.5);
+%     demo_live_matlab_mobile('video_sensorlog', {'D:\rekaman.mp4', 'D:\sensorlog_1.mat'});
 
     if nargin < 1 || isempty(operationMode)
         operationMode = 'indoor_vslam';
     end
     if nargin < 2 || isempty(numStepsOrDuration)
         numStepsOrDuration = 100;
+    end
+    if nargin < 3
+        extraArg1 = [];
+    end
+    if nargin < 4
+        extraArg2 = [];
     end
 
     thisDir     = fileparts(mfilename('fullpath'));
@@ -182,18 +177,28 @@ function demo_live_matlab_mobile(operationMode, numStepsOrDuration)
             axAtt  = subplot(1, 2, 2, 'Parent', fig);
 
             lastGpsTs = -Inf;
+            prevImuTs = NaN;
+            recorder  = SessionRecorder();
+            recorder.startRecording(mgr.Intrinsics);
+
             for step = 1:numStepsOrDuration
                 if ~ishandle(fig), break; end
                 pause(0.25);
                 [pkt, ~] = mgr.readNextPacket();
+                recorder.appendPacket(pkt);
 
                 nImu = size(pkt.AccelSlice, 1);
                 for j = 1:nImu
                     if j == 1
-                        dt = 0.01;
+                        if isfinite(prevImuTs)
+                            dt = min(0.25, max(1e-3, pkt.IMUTimestamps(1) - prevImuTs));
+                        else
+                            dt = 0.01;
+                        end
                     else
-                        dt = max(1e-3, pkt.IMUTimestamps(j) - pkt.IMUTimestamps(j-1));
+                        dt = min(0.25, max(1e-3, pkt.IMUTimestamps(j) - pkt.IMUTimestamps(j-1)));
                     end
+                    prevImuTs = pkt.IMUTimestamps(j);
                     magArg = [];
                     if size(pkt.MagSlice, 1) >= 1
                         magArg = pkt.MagSlice(min(j, size(pkt.MagSlice, 1)), :);
@@ -203,7 +208,9 @@ function demo_live_matlab_mobile(operationMode, numStepsOrDuration)
 
                 if ~isempty(pkt.LatestGPS) && pkt.LatestGPS.Timestamp > lastGpsTs
                     g = pkt.LatestGPS;
-                    ekf.updateGPS([g.Latitude, g.Longitude, g.Altitude], g.HorizAccuracy, g.Timestamp);
+                    velG = [];
+                    if isfield(g, 'VelocityENU'), velG = g.VelocityENU; end
+                    ekf.updateGPS([g.Latitude, g.Longitude, g.Altitude], g.HorizAccuracy, g.Timestamp, velG);
                     lastGpsTs = g.Timestamp;
                 end
 
@@ -216,24 +223,125 @@ function demo_live_matlab_mobile(operationMode, numStepsOrDuration)
                     hold(axTraj, 'off'); grid(axTraj, 'on'); axis(axTraj, 'equal');
                     xlabel(axTraj, 'East [m]'); ylabel(axTraj, 'North [m]');
                     poseNow = ekf.getCurrentPose();
-                    title(axTraj, sprintf('Jarak: %.1f m | Heading: %.1f deg', poseNow.TotalDistanceM, poseNow.HeadingNorthDeg));
+                    title(axTraj, sprintf('Jarak: %.1f m | Heading: %.1f deg | VirtGyro: %d', ...
+                        poseNow.TotalDistanceM, poseNow.HeadingNorthDeg, ekf.IsVirtualGyro));
                     legend(axTraj, 'Location', 'best');
 
-                    plot(axAtt, ekf.HistoryTime, ekf.HistoryEulerDeg, 'LineWidth', 1.3);
+                    % Putuskan garis loncatan wrap +/-180 derajat dengan NaN agar grafik bersih tanpa garis vertikal palsu
+                    eulPlot = ekf.HistoryEulerDeg;
+                    for col = 1:3
+                        jumps = find(abs(diff(eulPlot(:, col))) > 180.0);
+                        eulPlot(jumps, col) = NaN;
+                    end
+                    plot(axAtt, ekf.HistoryTime, eulPlot, 'LineWidth', 1.3);
+                    ylim(axAtt, [-190, 190]);
                     grid(axAtt, 'on'); xlabel(axAtt, 'Waktu [s]'); ylabel(axAtt, 'Derajat');
                     title(axAtt, 'Orientasi 3D (Yaw, Pitch, Roll)');
                     legend(axAtt, {'Yaw', 'Pitch', 'Roll'}, 'Location', 'best');
                     drawnow limitrate;
                 end
             end
+            recorder.stopRecording();
+            ts = char(datetime('now', 'Format', 'yyyyMMdd_HHmmss'));
+            if ~isempty(recorder.IMUTimestamps)
+                recOut = fullfile(projectRoot, 'data', 'sessions', ['matlab_mobile_ekf_', ts, '.mat']);
+                recorder.saveSession(recOut);
+                fprintf('Rekaman sensor sesi EKF disimpan ke: %s\n', recOut);
+            end
             if ishandle(fig) && ~isempty(ekf.HistoryPosENU)
-                ts = char(datetime('now', 'Format', 'yyyyMMdd_HHmmss'));
                 figOut = fullfile(projectRoot, 'output', 'figures', ['live_outdoor_ekf_', ts, '.png']);
                 try exportgraphics(fig, figOut, 'Resolution', 160); fprintf('Grafik Live ES-EKF disimpan ke: %s\n', figOut); catch, end
             end
             mgr.disconnect();
 
+        case 'hybrid_buffered'
+            camSource = 'webcam';
+            if ~isempty(extraArg1), camSource = char(extraArg1); end
+            bufDelay  = 2.5;
+            if ~isempty(extraArg2), bufDelay = min(5.0, max(0.0, double(extraArg2))); end
+            fprintf('=== LIVE NEAR-REAL-TIME BUFFERED VSLAM (BUFFER %.1f DETIK <= 5s) ===\n', bufDelay);
+
+            mgr = MobileStreamManager('hybrid_mobiledev_ipcam', struct( ...
+                'BufferDelaySec', bufDelay, ...
+                'MaxBufferDelaySec', 5.0));
+            mgr.connect(camSource);
+            cleanupMgr = onCleanup(@() mgr.disconnect()); %#ok<NASGU>
+            fprintf('%s\n', mgr.StatusMessage);
+
+            vslam = RobustIndoorVSLAM(mgr.Intrinsics, [], struct('EnableDynamicFilter', true, 'UseVisualInertial', false));
+            fig = figure('Name', 'Near-Real-Time Buffered VSLAM (<= 5s Delay)', 'Position', [80, 80, 1180, 500], 'Color', 'w');
+            if exist('theme', 'file') > 0, try theme(fig, 'light'); catch, end, end
+            axCam = subplot(1, 2, 1, 'Parent', fig);
+            axMap = subplot(1, 2, 2, 'Parent', fig);
+
+            for k = 1:numStepsOrDuration
+                if ~ishandle(fig), break; end
+                [pkt, ~] = mgr.readNextPacket();
+                if isempty(pkt.Frame), continue; end
+                info = vslam.processPacket(pkt);
+                latSec = 0.0;
+                if isfield(pkt, 'BufferLatencySec'), latSec = pkt.BufferLatencySec; end
+
+                imshow(info.OverlayRGB, 'Parent', axCam);
+                title(axCam, sprintf('Frame %d/%d | %s | Delay Buffer: %.2f s', k, numStepsOrDuration, info.Status, latSec));
+
+                pts = vslam.getAllMapPoints();
+                poses = vslam.getAllCameraPoses();
+                cla(axMap); hold(axMap, 'on');
+                if ~isempty(pts), scatter3(axMap, pts(:,1), pts(:,2), pts(:,3), 10, pts(:,3), 'filled'); end
+                if ~isempty(poses)
+                    tr = vertcat(poses.Translation);
+                    plot3(axMap, tr(:,1), tr(:,2), tr(:,3), 'r-', 'LineWidth', 1.8);
+                end
+                hold(axMap, 'off'); grid(axMap, 'on'); axis(axMap, 'equal'); view(axMap, 35, 25);
+                title(axMap, sprintf('3D Map (%d titik, %d KF)', size(pts, 1), info.NumKeyFrames));
+                drawnow limitrate;
+            end
+            vslam.finishProcessing();
+            ptsFinal = vslam.getAllMapPoints();
+            posesFinal = vslam.getAllCameraPoses();
+            if size(ptsFinal, 1) >= 20
+                ts = char(datetime('now', 'Format', 'yyyyMMdd_HHmmss'));
+                prefix = fullfile(projectRoot, 'output', 'pointclouds', ['hybrid_buffered_scan_', ts]);
+                cOut = PointCloudExporter.processAndExport(ptsFinal, posesFinal, vslam.FrameTimestamps, prefix, ...
+                    struct('AutoMetricScale', true, 'AssumedCamHeightM', 1.30));
+                fprintf('3D Point Cloud (.ply) diekspor ke: %s\n', cOut.PLYFilePath);
+            end
+            delete(vslam);
+
+        case 'video_sensorlog'
+            pairArg = numStepsOrDuration;
+            if ~isempty(extraArg1) && (ischar(numStepsOrDuration) || isstring(numStepsOrDuration))
+                pairArg = {char(numStepsOrDuration), extraArg1};
+            end
+            fprintf('=== VSLAM DARI VIDEO KAMERA BAWAAN HP (.mp4) + SENSORLOG MATLAB MOBILE ===\n');
+            mgr = MobileStreamManager('video_plus_sensorlog');
+            mgr.connect(pairArg);
+            fprintf('%s\n', mgr.StatusMessage);
+
+            vslam = RobustIndoorVSLAM(mgr.Intrinsics, [], struct('EnableDynamicFilter', true, 'UseVisualInertial', false));
+            while true
+                [pkt, more] = mgr.readNextPacket();
+                if isnan(pkt.Timestamp), break; end
+                vslam.processPacket(pkt);
+                if ~more, break; end
+            end
+            vslam.finishProcessing();
+            ptsFinal = vslam.getAllMapPoints();
+            posesFinal = vslam.getAllCameraPoses();
+            fprintf('Selesai! %d frame | %d keyframe | %d titik 3D.\n', ...
+                vslam.FrameCount, numel(posesFinal), size(ptsFinal, 1));
+            if size(ptsFinal, 1) >= 20
+                ts = char(datetime('now', 'Format', 'yyyyMMdd_HHmmss'));
+                prefix = fullfile(projectRoot, 'output', 'pointclouds', ['phone_video_vslam_', ts]);
+                cOut = PointCloudExporter.processAndExport(ptsFinal, posesFinal, vslam.FrameTimestamps, prefix, ...
+                    struct('AutoMetricScale', true, 'AssumedCamHeightM', 1.30));
+                navOut = OccupancyGridNavigator.buildMapAndPlanPath(cOut.CleanPoints, cOut.TrajectoryXYZ);
+                fprintf('PLY: %s | Rute A*: %.2f m\n', cOut.PLYFilePath, navOut.PathLengthM);
+            end
+            delete(vslam);
+
         otherwise
-            error('Mode tidak dikenali: %s (gunakan indoor_vslam, outdoor_ekf, atau imu_calibration)', operationMode);
+            error('Mode tidak dikenali: %s (gunakan indoor_vslam, outdoor_ekf, imu_calibration, hybrid_buffered, atau video_sensorlog)', operationMode);
     end
 end
